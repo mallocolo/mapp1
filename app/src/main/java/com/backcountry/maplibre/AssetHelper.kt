@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import com.caverock.androidsvg.SVG
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
 class AssetHelper(private val context: Context) {
@@ -12,66 +14,53 @@ class AssetHelper(private val context: Context) {
         get() = context.getExternalFilesDir(null) ?: context.filesDir
 
     fun ensureOfflineFolders() {
-        listOf("maps", "contours", "dem", "slopes").forEach { dirName ->
+        listOf("maps", "contours", "dem", "slopes", "packs").forEach { dirName ->
             File(externalBaseDir, dirName).mkdirs()
         }
     }
 
-    fun prepareStyleJson(): String {
+    fun buildStyleJson(pack: MapPack): String {
         val fontsDir = File(context.filesDir, "fonts").apply { mkdirs() }
         copyAssetDir("fonts", fontsDir)
 
-        val basePm = File(externalBaseDir, "maps/lario_base.pmtiles").absolutePath
-        val contoursPm = File(externalBaseDir, "contours/lario_contours.pmtiles").absolutePath
-        val demPm = File(externalBaseDir, "dem/lario_dem.pmtiles").absolutePath
-        val slopesPm = File(externalBaseDir, "slopes/lario_slopes.pmtiles").absolutePath
+        val raw = context.assets.open("backcountry_style.json").bufferedReader().use { it.readText() }
+        val root = JSONObject(raw)
+        root.put("glyphs", "file://${fontsDir.absolutePath}/{fontstack}/{range}.pbf")
 
-        var raw = context.assets.open("backcountry_style.json").bufferedReader().use { it.readText() }
-        raw = raw
-            .replace(
-                "https://tiles.openfreemap.org/fonts/",
-                "file://${fontsDir.absolutePath}/"
-            )
-            .replace(
-                "file:///data/user/0/com.backcountry.maplibre/files/fonts/",
-                "file://${fontsDir.absolutePath}/"
-            )
-            .replace(
-                "pmtiles://http://localhost:8000/lario_base.pmtiles",
-                "pmtiles://file://$basePm"
-            )
-            .replace(
-                "pmtiles://http://localhost:8000/lario_contours.pmtiles",
-                "pmtiles://file://$contoursPm"
-            )
-            .replace(
-                "pmtiles://http://localhost:8000/lario_dem.pmtiles",
-                "pmtiles://file://$demPm"
-            )
-            .replace(
-                "pmtiles://http://localhost:8000/lario_slopes.pmtiles",
-                "pmtiles://file://$slopesPm"
-            )
-            .replace(
-                "pmtiles://file:///data/user/0/com.backcountry.maplibre/files/maps/lario_base.pmtiles",
-                "pmtiles://file://$basePm"
-            )
-            .replace(
-                "pmtiles://file:///data/user/0/com.backcountry.maplibre/files/contours/lario_contours.pmtiles",
-                "pmtiles://file://$contoursPm"
-            )
-            .replace(
-                "pmtiles://file:///data/user/0/com.backcountry.maplibre/files/dem/lario_dem.pmtiles",
-                "pmtiles://file://$demPm"
-            )
-            .replace(
-                "pmtiles://file:///data/user/0/com.backcountry.maplibre/files/slopes/lario_slopes.pmtiles",
-                "pmtiles://file://$slopesPm"
-            )
+        val sources = root.optJSONObject("sources") ?: JSONObject().also { root.put("sources", it) }
+        val sourceFiles = mapOf(
+            "base" to pack.baseFile,
+            "contours" to pack.contoursFile,
+            "dem" to pack.demFile,
+            "slopes" to pack.slopesFile
+        )
 
-        val outStyle = File(context.filesDir, "resolved_style.json")
-        outStyle.writeText(raw)
-        return "file://${outStyle.absolutePath}"
+        val removedSources = mutableSetOf<String>()
+        for ((key, file) in sourceFiles) {
+            if (file != null && file.exists()) {
+                sources.optJSONObject(key)?.put("url", "pmtiles://file://${file.absolutePath}")
+            } else {
+                sources.remove(key)
+                removedSources.add(key)
+            }
+        }
+
+        if (removedSources.isNotEmpty()) {
+            val layers = root.optJSONArray("layers")
+            if (layers != null) {
+                val filtered = JSONArray()
+                for (i in 0 until layers.length()) {
+                    val layer = layers.getJSONObject(i)
+                    val src = layer.optString("source", "")
+                    if (src.isEmpty() || src !in removedSources) {
+                        filtered.put(layer)
+                    }
+                }
+                root.put("layers", filtered)
+            }
+        }
+
+        return root.toString()
     }
 
     fun loadSvgBitmaps(sizePx: Int = 48): Map<String, Bitmap> {
