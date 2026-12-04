@@ -2,7 +2,9 @@ package com.backcountry.maplibre
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -11,13 +13,22 @@ import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
+import android.view.Gravity
 import android.view.View
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.backcountry.maplibre.databinding.ActivityMainBinding
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -33,16 +44,18 @@ import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
-import java.io.File
 import kotlin.math.abs
 
 class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var assetHelper: AssetHelper
+    private lateinit var packManager: MapPackManager
 
     private var mapLibreMap: MapLibreMap? = null
     private var styleLoaded: Style? = null
+    private var activePack: MapPack? = null
+    private var svgBitmaps: Map<String, Bitmap> = emptyMap()
 
     private var isWinter = false
     private var showHuts = true
@@ -72,7 +85,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
     private val gpsAccuracyLayerId = "gps-accuracy-layer"
     private val gpsDotLayerId = "gps-dot-layer"
 
-    private val permissionLauncher = registerForActivityResult(
+    private val locationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
         if (granted[Manifest.permission.ACCESS_FINE_LOCATION] == true) {
@@ -80,16 +93,50 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         }
     }
 
+    private val legacyStoragePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            openFolderLauncher.launch(null)
+        } else {
+            Toast.makeText(this, "Storage permission is needed to open local folders", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val manageAllFilesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
+            openFolderLauncher.launch(null)
+        } else {
+            Toast.makeText(this, "All files access not granted — use Import .zip instead", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val openFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) handleSelectedFolder(uri)
+    }
+
+    private val importZipLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) handleSelectedZip(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Must be initialized before inflating MapView
         MapLibre.getInstance(this)
 
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
         assetHelper = AssetHelper(this).apply { ensureOfflineFolders() }
+        packManager = MapPackManager(this)
+        svgBitmaps = assetHelper.loadSvgBitmaps(48)
+
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
         sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
         rotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
@@ -101,39 +148,254 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
     }
 
     private fun initMap() {
-        val styleUri = assetHelper.prepareStyleJson()
-        val missingFiles = listOf(
-            File(assetHelper.externalBaseDir, "maps/lario_base.pmtiles"),
-            File(assetHelper.externalBaseDir, "contours/lario_contours.pmtiles"),
-            File(assetHelper.externalBaseDir, "dem/lario_dem.pmtiles")
-        ).filterNot { it.exists() }
-
-        binding.txtStatus.text = if (missingFiles.isEmpty()) {
-            "Offline PMTiles ready (${assetHelper.externalBaseDir.absolutePath})"
-        } else {
-            "Missing in ${assetHelper.externalBaseDir.absolutePath}:\n" +
-                missingFiles.joinToString("\n") { it.name }
-        }
+        val initialPack = packManager.getActivePack()
 
         binding.mapView.getMapAsync { map ->
             mapLibreMap = map
             map.setMinZoomPreference(8.0)
             map.setMaxZoomPreference(18.0)
             map.setMaxPitchPreference(0.0)
+
+            val center = packManager.readPmTilesCenter(initialPack.baseFile ?: initialPack.demFile)
             map.cameraPosition = CameraPosition.Builder()
-                .target(LatLng(45.84, 9.29))
-                .zoom(12.0)
+                .target(LatLng(center?.lat ?: 45.84, center?.lon ?: 9.29))
+                .zoom(center?.zoom ?: 12.0)
                 .build()
 
-            map.setStyle(Style.Builder().fromUri(styleUri)) { style ->
-                styleLoaded = style
-                assetHelper.loadSvgBitmaps(48).forEach { (id, bmp) ->
-                    style.addImage(id, bmp)
+            loadPack(initialPack, moveCamera = false)
+        }
+    }
+
+    private fun loadPack(pack: MapPack, moveCamera: Boolean) {
+        activePack = pack
+        packManager.setActivePack(pack.id)
+
+        val hasSlopes = pack.slopesFile != null
+        binding.chipSlopes.isEnabled = hasSlopes
+        binding.chipSlopes.alpha = if (hasSlopes) 1.0f else 0.45f
+
+        val hasContours = pack.contoursFile != null
+        binding.chipContourEle.isEnabled = hasContours
+        binding.chipContourEle.alpha = if (hasContours) 1.0f else 0.45f
+
+        binding.txtStatus.text = if (pack.hasAnyLayer) {
+            "${pack.name} • ${pack.layerSummary()}"
+        } else {
+            "No offline maps yet — tap the map button to open a folder or import a .zip"
+        }
+
+        val map = mapLibreMap ?: return
+        val styleJson = assetHelper.buildStyleJson(pack)
+
+        map.setStyle(Style.Builder().fromJson(styleJson)) { style ->
+            styleLoaded = style
+            svgBitmaps.forEach { (id, bmp) ->
+                style.addImage(id, bmp)
+            }
+            setupGpsSourceAndLayers(style)
+            currentLatLng?.let { updateGpsGeoJson(it) }
+            applyAllStates(style)
+
+            if (moveCamera) {
+                val center = packManager.readPmTilesCenter(pack.baseFile ?: pack.demFile ?: pack.contoursFile)
+                if (center != null) {
+                    followGps = false
+                    map.moveCamera(
+                        CameraUpdateFactory.newLatLngZoom(LatLng(center.lat, center.lon), center.zoom)
+                    )
                 }
-                setupGpsSourceAndLayers(style)
-                applyAllStates(style)
             }
         }
+    }
+
+    private fun showMapsDialog() {
+        val packs = packManager.getAllPacks()
+        val currentId = activePack?.id ?: MapPackManager.DEFAULT_PACK_ID
+
+        val labels = packs.map { pack ->
+            val prefix = if (pack.id == currentId) "● " else "   "
+            val tag = when {
+                pack.isDefault -> ""
+                pack.isImportedZip -> " [ZIP]"
+                else -> " [Folder]"
+            }
+            "$prefix${pack.name}$tag\n   ${pack.layerSummary()}"
+        }.toTypedArray()
+
+        val builder = MaterialAlertDialogBuilder(this)
+            .setTitle("Offline Maps")
+            .setItems(labels) { _, which ->
+                val chosen = packs[which]
+                if (!chosen.hasAnyLayer) {
+                    Toast.makeText(this, "No .pmtiles files found in ${chosen.name}", Toast.LENGTH_LONG).show()
+                } else {
+                    loadPack(chosen, moveCamera = true)
+                }
+            }
+            .setPositiveButton("Open folder") { _, _ ->
+                launchOpenFolderWithPermission()
+            }
+            .setNegativeButton("Import .zip") { _, _ ->
+                importZipLauncher.launch(
+                    arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
+                )
+            }
+
+        val removable = packs.filterNot { it.isDefault }
+        if (removable.isNotEmpty()) {
+            builder.setNeutralButton("Remove…") { _, _ ->
+                showRemovePackDialog(removable)
+            }
+        }
+
+        builder.show()
+    }
+
+    private fun showRemovePackDialog(removable: List<MapPack>) {
+        val names = removable.map { pack ->
+            if (pack.isImportedZip) {
+                val mb = String.format("%.1f MB", packManager.folderSizeMb(pack.dirPath))
+                "${pack.name} [ZIP, $mb]"
+            } else {
+                "${pack.name} [Folder link]"
+            }
+        }.toTypedArray()
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Remove map")
+            .setItems(names) { _, which ->
+                val target = removable[which]
+                val msg = if (target.isImportedZip) {
+                    val mb = String.format("%.1f MB", packManager.folderSizeMb(target.dirPath))
+                    "Delete imported pack \"${target.name}\" and free $mb?"
+                } else {
+                    "Remove \"${target.name}\" from the list? Your files on disk will not be deleted."
+                }
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("Confirm")
+                    .setMessage(msg)
+                    .setPositiveButton("Remove") { _, _ ->
+                        val wasActive = activePack?.id == target.id
+                        packManager.removePack(target)
+                        Toast.makeText(this, "Removed ${target.name}", Toast.LENGTH_SHORT).show()
+                        if (wasActive) {
+                            loadPack(packManager.getActivePack(), moveCamera = true)
+                        }
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun launchOpenFolderWithPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (Environment.isExternalStorageManager()) {
+                openFolderLauncher.launch(null)
+            } else {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("Allow folder access")
+                    .setMessage(
+                        "To read .pmtiles directly from your folders without copying them, enable \"All files access\" for BackcountryMap once. (If you prefer not to, use \"Import .zip\" instead.)"
+                    )
+                    .setPositiveButton("Open Settings") { _, _ ->
+                        val intent = runCatching {
+                            Intent(
+                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:$packageName")
+                            )
+                        }.getOrElse {
+                            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                        }
+                        manageAllFilesLauncher.launch(intent)
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        } else {
+            val granted = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                openFolderLauncher.launch(null)
+            } else {
+                legacyStoragePermissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }
+    }
+
+    private fun handleSelectedFolder(uri: Uri) {
+        val dir = packManager.resolveTreeUriToFile(uri)
+        if (dir == null) {
+            Toast.makeText(
+                this,
+                "Please choose a folder on device storage (or use Import .zip for cloud files)",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        try {
+            val pack = packManager.registerFolder(dir)
+            Toast.makeText(this, "Loaded ${pack.name} (${pack.layerSummary()})", Toast.LENGTH_SHORT).show()
+            loadPack(pack, moveCamera = true)
+        } catch (e: Exception) {
+            Toast.makeText(this, e.message ?: "Failed to open folder", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun handleSelectedZip(uri: Uri) {
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(pad, pad, pad, pad)
+        }
+        val spinner = ProgressBar(this)
+        val label = TextView(this).apply {
+            text = "Opening archive…"
+            setPadding(pad, 0, 0, 0)
+            textSize = 14f
+        }
+        row.addView(spinner)
+        row.addView(label)
+
+        val progressDialog = MaterialAlertDialogBuilder(this)
+            .setTitle("Importing map pack")
+            .setView(row)
+            .setCancelable(false)
+            .show()
+
+        Thread {
+            try {
+                val pack = packManager.importZip(uri) { status ->
+                    runOnUiThread { label.text = status }
+                }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        progressDialog.dismiss()
+                        Toast.makeText(
+                            this,
+                            "Imported ${pack.name} (${pack.layerSummary()})",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        loadPack(pack, moveCamera = true)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        progressDialog.dismiss()
+                        Toast.makeText(
+                            this,
+                            e.message ?: "Failed to import .zip",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }.start()
     }
 
     private fun setupGpsSourceAndLayers(style: Style) {
@@ -247,6 +509,10 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
             }
         }
 
+        binding.fabMaps.setOnClickListener {
+            showMapsDialog()
+        }
+
         binding.fabMyLocation.setOnClickListener {
             val pos = currentLatLng
             if (pos != null) {
@@ -357,7 +623,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         if (granted) {
             startLocationAndCompass()
         } else {
-            permissionLauncher.launch(
+            locationPermissionLauncher.launch(
                 arrayOf(
                     Manifest.permission.ACCESS_FINE_LOCATION,
                     Manifest.permission.ACCESS_COARSE_LOCATION
