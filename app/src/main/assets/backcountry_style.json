@@ -1,25 +1,25 @@
 {
   "version": 8,
   "name": "Backcountry Topo",
-  "glyphs": "file:///data/user/0/com.backcountry.maplibre/files/fonts/{fontstack}/{range}.pbf",
+  "glyphs": "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
   "sources": {
     "base": {
       "type": "vector",
-      "url": "pmtiles://file:///data/user/0/com.backcountry.maplibre/files/maps/lario_base.pmtiles"
+      "url": "pmtiles://http://localhost:8000/lario_base.pmtiles"
     },
     "contours": {
       "type": "vector",
-      "url": "pmtiles://file:///data/user/0/com.backcountry.maplibre/files/contours/lario_contours.pmtiles"
+      "url": "pmtiles://http://localhost:8000/lario_contours.pmtiles"
     },
     "dem": {
       "type": "raster-dem",
-      "url": "pmtiles://file:///data/user/0/com.backcountry.maplibre/files/dem/lario_dem.pmtiles",
+      "url": "pmtiles://http://localhost:8000/lario_dem.pmtiles",
       "encoding": "terrarium",
       "tileSize": 256
     },
     "slopes": {
       "type": "raster",
-      "url": "pmtiles://file:///data/user/0/com.backcountry.maplibre/files/slopes/lario_slopes.pmtiles",
+      "url": "pmtiles://http://localhost:8000/lario_slopes.pmtiles",
       "tileSize": 256
     }
   },
@@ -425,7 +425,7 @@
           "advanced", "#1C1C1C",
           "#1E88E5"
         ],
-        "line-width": 2.4
+        "line-width": 3.5
       }
     },
     {
@@ -476,7 +476,7 @@
       "paint": {
         "line-color": "#FBC02D",
         "line-width": ["interpolate", ["linear"], ["zoom"], 10, 2.6, 13, 3.2, 15, 4.0],
-        "line-dasharray": [0.01, 5.5]
+        "line-dasharray": [0.01, 2.5]
       }
     },
     {
@@ -715,10 +715,10 @@
         "text-field": ["get", "name"],
         "text-font": ["Noto Sans Italic"],
         "text-size": [
-          "case",
-          ["==", ["get", "class"], "glacier"],
-          ["step", ["zoom"], 9.5, 12, 12],
-          11.5
+          "step", ["zoom"],
+          ["case", ["==", ["get", "class"], "glacier"], 9.5, 11.5],
+          12,
+          ["case", ["==", ["get", "class"], "glacier"], 12, 11.5]
         ]
       },
       "paint": {
@@ -873,24 +873,26 @@
       "layout": {
         "icon-image": ["get", "class"],
         "icon-size": [
-          "match", ["get", "class"],
-          "alpine_hut", ["step", ["zoom"], 0.75, 12, 0.90],
-          "bivouac",    ["step", ["zoom"], 0.72, 12, 0.85],
-          ["step", ["zoom"], 0.65, 12, 0.76]
+          "step", ["zoom"],
+          ["match", ["get", "class"], "alpine_hut", 0.75, "bivouac", 0.72, 0.65],
+          12,
+          ["match", ["get", "class"], "alpine_hut", 0.90, "bivouac", 0.85, 0.76]
         ],
         "icon-allow-overlap": true,
         "text-field": [
-          "case",
-          ["==", ["get", "class"], "shelter"],
-          ["step", ["zoom"], "", 11, ["coalesce", ["get", "name"], ""]],
-          ["step", ["zoom"], "", 10, ["coalesce", ["get", "name"], ""]]
+          "step", ["zoom"],
+          "",
+          10,
+          ["case", ["==", ["get", "class"], "shelter"], "", ["coalesce", ["get", "name"], ""]],
+          11,
+          ["coalesce", ["get", "name"], ""]
         ],
         "text-font": ["Noto Sans Bold"],
         "text-size": [
-          "match", ["get", "class"],
-          "alpine_hut", ["step", ["zoom"], 11, 12, 14],
-          "bivouac",    ["step", ["zoom"], 10, 12, 13],
-          ["step", ["zoom"], 10, 12, 12]
+          "step", ["zoom"],
+          ["match", ["get", "class"], "alpine_hut", 11, 10],
+          12,
+          ["match", ["get", "class"], "alpine_hut", 14, "bivouac", 13, 12]
         ],
         "text-anchor": "top",
         "text-offset": [0, 0.9],
