@@ -306,7 +306,6 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
             PropertyFactory.hillshadeShadowColor(arrayOf(if (isWinter) "#334E68" else "#3E4A3E")),
             PropertyFactory.hillshadeAccentColor(if (isWinter) "#4A6580" else "#5A6555")
         )
-        )
         style.getLayerAs<FillLayer>("water-fill")?.setProperties(
             PropertyFactory.fillColor(if (isWinter) "#A4CCE8" else "#92CEF2")
         )
